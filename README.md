@@ -4,6 +4,9 @@ A small Linux app for setting the color of your RGB case fans. It's a color
 picker with a brightness slider and an on/off button, and fans change as you
 drag. It uses [OpenRGB](https://openrgb.org) to talk to the hardware.
 
+Fans can also follow how hard the computer is working: pick an **Idle** and a
+**Busy** color, and they shift smoothly between the two with CPU load.
+
 Your color can be re-applied at every login, since most motherboards forget it
 when they power off.
 
@@ -37,6 +40,9 @@ Open **Fanlights** from your app menu, or run `fanlights`.
     fanlights FA5B3D             set a color (and remember it)
     fanlights FA5B3D 40          ...at 40% brightness
     fanlights off | on | random
+    fanlights load               follow CPU load between the idle and busy colors
+    fanlights load FFF08A E25822 ...and set those two colors
+    fanlights solid              back to one color
     fanlights --restore          apply the saved settings
     fanlights --list             list OpenRGB devices
     fanlights --device "Mystic"  choose which device to control
@@ -51,10 +57,25 @@ Settings live in `~/.config/fanlights/settings.json`:
 | `color`      | Hex color, like `FA5B3D`                                   |
 | `brightness` | 0–100                                                      |
 | `on`         | `false` turns the lights off                               |
+| `effect`     | `solid`, or `load` to follow CPU load                      |
+| `idle`, `busy` | The colors at 0% and 100% CPU load                       |
+| `port`       | Local port for the load effect's OpenRGB server (6743)     |
 | `device`     | OpenRGB device name, or part of it (case doesn't matter)   |
 | `mode`       | OpenRGB mode to use; `direct` by default, `static` on some devices |
 | `openrgb`    | Path to the OpenRGB program, if it isn't found on its own  |
 | `favorites`  | The custom colors in the picker                            |
+
+## How the load effect works
+
+While the load effect is on, a small background process (`fanlights
+--daemon`) samples CPU load from `/proc/stat` four times a second and smooths
+it, so the color heats up within a second or two and cools off more slowly. It
+runs its own OpenRGB SDK server on `127.0.0.1` so colors can change without
+OpenRGB re-detecting your hardware each time. Switching back to a solid color
+stops both.
+
+Like any OpenRGB SDK server, it accepts connections from any program on this
+computer (not from the network).
 
 ## If the fans don't change
 

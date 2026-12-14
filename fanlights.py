@@ -2,36 +2,50 @@
 """Fanlights: pick the color of your RGB case fans through OpenRGB."""
 
 import argparse
+import colorsys
+import fcntl
 import glob
 import json
+import math
 import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 CONFIG_DIR = os.path.join(CONFIG_HOME, "fanlights")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 AUTOSTART_FILE = os.path.join(CONFIG_HOME, "autostart", "fanlights.desktop")
+LOCK_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or CONFIG_DIR, "fanlights.lock")
 
 DEFAULTS = {
     "color": "FA5B3D",
     "brightness": 100,
     "on": True,
+    "effect": "solid",   # "solid", or "load" to follow CPU load from idle to busy
+    "idle": "FFF08A",
+    "busy": "E25822",
     "device": "Mystic Light",
     "mode": "direct",
     "openrgb": "",
+    "port": 6743,
     "favorites": [],
 }
+EFFECTS = ("solid", "load")
 
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
 DEVICE_LINE_RE = re.compile(r"^(\d+): (.+)$")
 TIMEOUT = 60
+TICK = 0.25          # seconds between load samples
+RISE, FALL = 1.0, 3.0  # smoothing time constants: quick to heat up, slow to cool
 
 
-# ---------------------------------------------------------------- settings --
+# ------------------------------------------------------------------ colors --
 
 def parse_color(text):
     """Return a color as RRGGBB, or raise ValueError."""
@@ -44,21 +58,56 @@ def parse_color(text):
     return h
 
 
+def to_rgb(h):
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def to_hex(rgb):
+    return "".join(f"{max(0, min(255, round(v))):02X}" for v in rgb)
+
+
+def mix(a, b, t):
+    return to_hex(x + (y - x) * t for x, y in zip(to_rgb(a), to_rgb(b)))
+
+
+def output_color(settings, load=None):
+    """The color to send: effect, on/off and brightness applied."""
+    if not settings["on"]:
+        return "000000"
+    if settings["effect"] == "load" and load is not None:
+        c = mix(settings["idle"], settings["busy"], load)
+    else:
+        c = settings["color"]
+    b = settings["brightness"]
+    return to_hex(v * b / 100 for v in to_rgb(c))
+
+
+# ---------------------------------------------------------------- settings --
+
 def clean(settings):
     """Coerce settings into safe values; unknown keys are dropped."""
     s = dict(DEFAULTS)
     for key in DEFAULTS:
         if key in settings:
             s[key] = settings[key]
-    try:
-        s["color"] = parse_color(str(s["color"]))
-    except ValueError:
-        s["color"] = DEFAULTS["color"]
+    for key in ("color", "idle", "busy"):
+        try:
+            s[key] = parse_color(str(s[key]))
+        except ValueError:
+            s[key] = DEFAULTS[key]
     try:
         s["brightness"] = max(0, min(100, int(s["brightness"])))
     except (TypeError, ValueError):
         s["brightness"] = 100
-    s["on"] = bool(s["on"])
+    try:
+        s["port"] = int(s["port"])
+        if not 1024 <= s["port"] <= 65535:
+            raise ValueError
+    except (TypeError, ValueError):
+        s["port"] = DEFAULTS["port"]
+    s["on"] = s["on"] is not False
+    if s["effect"] not in EFFECTS:
+        s["effect"] = "solid"
     for key in ("device", "mode", "openrgb"):
         s[key] = str(s[key]).strip()
     # Never let a value be read as a command-line option by OpenRGB.
@@ -108,6 +157,13 @@ def save(settings):
     os.replace(tmp, SETTINGS_FILE)
 
 
+def settings_mtime():
+    try:
+        return os.stat(SETTINGS_FILE).st_mtime_ns
+    except OSError:
+        return 0
+
+
 # ----------------------------------------------------------------- openrgb --
 
 def find_openrgb(settings):
@@ -119,14 +175,6 @@ def find_openrgb(settings):
         if c and os.path.isfile(c) and os.access(c, os.X_OK):
             return c
     return None
-
-
-def output_color(settings):
-    if not settings["on"]:
-        return "000000"
-    c = settings["color"]
-    b = settings["brightness"]
-    return "".join(f"{int(c[i:i + 2], 16) * b // 100:02X}" for i in (0, 2, 4))
 
 
 def apply_command(settings):
@@ -157,7 +205,7 @@ def parse_devices(output):
 
 
 def apply(settings):
-    """Send the settings to the fans. Returns None, or an error message."""
+    """Send a solid color to the fans. Returns None, or an error message."""
     cmd = apply_command(settings)
     if not cmd:
         return "OpenRGB not found"
@@ -166,6 +214,199 @@ def apply(settings):
     except (OSError, subprocess.TimeoutExpired) as e:
         return str(e)
     return None if r.returncode == 0 else error_text(r.stdout + r.stderr)
+
+
+# ------------------------------------------------------------ load effect --
+# The load effect runs as a small background process ("--daemon") that keeps
+# an OpenRGB SDK server open on 127.0.0.1, so colors change without OpenRGB
+# re-detecting every device for each update. It follows the settings file and
+# exits by itself when the effect is switched back to solid.
+
+class CpuLoad:
+    """Overall CPU busy fraction from /proc/stat."""
+
+    def __init__(self):
+        self.prev = self.read()
+
+    @staticmethod
+    def read():
+        with open("/proc/stat") as f:
+            v = [int(x) for x in f.readline().split()[1:9]]
+        idle = v[3] + (v[4] if len(v) > 4 else 0)
+        return idle, sum(v)
+
+    def sample(self):
+        idle, total = self.read()
+        d_idle, d_total = idle - self.prev[0], total - self.prev[1]
+        self.prev = (idle, total)
+        return 0.0 if d_total <= 0 else max(0.0, min(1.0, 1 - d_idle / d_total))
+
+
+def lock(path=LOCK_FILE):
+    """Hold the single-instance lock. Returns the open fd, or None if held."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def daemon_running():
+    fd = lock()
+    if fd is None:
+        return True
+    os.close(fd)
+    return False
+
+
+def start_daemon():
+    if daemon_running():
+        return
+    subprocess.Popen(launcher() + ["--daemon"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def die_with_parent():
+    """In a child process: get SIGTERM if the daemon dies, even by SIGKILL."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except (OSError, AttributeError):
+        pass
+
+
+def log(msg):
+    print(f"fanlights: {msg}", file=sys.stderr, flush=True)
+
+
+def run_daemon():
+    fd = lock()
+    if fd is None:
+        return 0  # one is already running
+    from openrgb import OpenRGBClient
+    from openrgb.utils import RGBColor
+
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stop.set())
+
+    s = load()
+    seen = settings_mtime()
+    server = None
+    client = dev = None
+    sent = None
+
+    def start_server():
+        nonlocal server
+        if server is not None and server.poll() is None:
+            return True
+        exe = find_openrgb(s)
+        if not exe:
+            log("OpenRGB not found")
+            return False
+        server = subprocess.Popen(
+            [exe, "--server", "--server-host", "127.0.0.1",
+             "--server-port", str(s["port"]), "--noautoconnect"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            preexec_fn=die_with_parent)
+        return True
+
+    def connect():
+        """Connect to the server (starting it if needed) and find the device."""
+        nonlocal client, dev, sent
+        client = dev = sent = None
+        deadline = time.monotonic() + 30
+        while not stop.is_set() and time.monotonic() < deadline:
+            try:
+                c = OpenRGBClient("127.0.0.1", s["port"], "Fanlights")
+            except OSError:
+                if not start_server():
+                    return False
+                stop.wait(0.5)
+                continue
+            while not stop.is_set() and time.monotonic() < deadline:
+                want = s["device"].lower()
+                found = next((d for d in c.devices if want in d.name.lower()), None)
+                if found:
+                    modes = [m.name.lower() for m in found.modes]
+                    if s["mode"].lower() in modes:
+                        found.set_mode(found.modes[modes.index(s["mode"].lower())])
+                    client, dev = c, found
+                    return True
+                stop.wait(0.5)
+                c.update()
+            log(f'no OpenRGB device matching "{s["device"]}"')
+            c.disconnect()
+            return False
+        return False
+
+    def send(color):
+        nonlocal sent
+        if color != sent:
+            dev.set_color(RGBColor(*to_rgb(color)), fast=True)
+            sent = color
+
+    cpu = CpuLoad()
+    level = cpu.sample()
+    try:
+        while not stop.is_set():
+            if dev is None and not connect():
+                stop.wait(10)
+                continue
+            m = settings_mtime()
+            if m != seen:
+                seen, old = m, s
+                s = load()
+                if (s["device"], s["port"], s["mode"]) != (old["device"], old["port"], old["mode"]):
+                    if s["port"] != old["port"] and server is not None:
+                        if server.poll() is None:
+                            os.killpg(server.pid, signal.SIGTERM)
+                            server.wait(10)
+                        server = None
+                    client.disconnect()
+                    dev = None
+                    continue
+            try:
+                if s["effect"] != "load":
+                    send(output_color(s))
+                    break
+                now = cpu.sample()
+                tau = RISE if now > level else FALL
+                level += (now - level) * (1 - math.exp(-TICK / tau))
+                send(output_color(s, level))
+            except Exception as e:  # connection to the server lost
+                log(f"lost OpenRGB connection: {e}")
+                dev = None
+                stop.wait(2)
+                continue
+            stop.wait(TICK)
+    finally:
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+        if server is not None and server.poll() is None:
+            os.killpg(server.pid, signal.SIGTERM)
+            try:
+                server.wait(10)
+            except subprocess.TimeoutExpired:
+                os.killpg(server.pid, signal.SIGKILL)
+        os.close(fd)
+    return 0
+
+
+def push(settings):
+    """Make the fans follow saved settings. Returns None, or an error message."""
+    if settings["effect"] == "load":
+        start_daemon()
+        return None
+    return apply(settings)  # a running daemon sees "solid" and exits by itself
 
 
 # --------------------------------------------------------------- autostart --
@@ -211,8 +452,8 @@ def run_gui(settings):
     from PyQt6.QtCore import QProcess, Qt, QTimer
     from PyQt6.QtGui import QColor, QIcon
     from PyQt6.QtWidgets import (
-        QApplication, QCheckBox, QColorDialog, QComboBox, QHBoxLayout, QLabel,
-        QPushButton, QSlider, QVBoxLayout, QWidget,
+        QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
+        QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget,
     )
 
     app = QApplication(sys.argv)
@@ -221,6 +462,13 @@ def run_gui(settings):
     icon = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icon.svg")
     if os.path.isfile(icon):
         app.setWindowIcon(QIcon(icon))
+
+    def chip_style(hexcolor):
+        r, g, b = to_rgb(hexcolor)
+        ink = "#000" if (0.299 * r + 0.587 * g + 0.114 * b) > 150 else "#fff"
+        return (f"QPushButton {{ background: #{hexcolor}; color: {ink}; border: 2px solid transparent;"
+                f" border-radius: 6px; padding: 6px 14px; }}"
+                f" QPushButton:checked {{ border-color: palette(highlight); font-weight: bold; }}")
 
     class Window(QWidget):
         def __init__(self):
@@ -244,6 +492,32 @@ def run_gui(settings):
             top.addWidget(self.device, 1)
             top.addWidget(self.power)
 
+            # Solid color, or follow CPU load between two colors.
+            self.solid = QPushButton("Solid")
+            self.loadfx = QPushButton("CPU load")
+            effects = QButtonGroup(self)
+            for b in (self.solid, self.loadfx):
+                b.setCheckable(True)
+                effects.addButton(b)
+            (self.loadfx if self.s["effect"] == "load" else self.solid).setChecked(True)
+            self.loadfx.toggled.connect(self.effect_toggled)
+
+            self.idle = QPushButton("Idle")
+            self.busy = QPushButton("Busy")
+            ends = QButtonGroup(self)
+            for b in (self.idle, self.busy):
+                b.setCheckable(True)
+                ends.addButton(b)
+            self.idle.setChecked(True)
+            self.idle.toggled.connect(lambda _: self.show_target())
+
+            fx = QHBoxLayout()
+            fx.addWidget(self.solid)
+            fx.addWidget(self.loadfx)
+            fx.addStretch(1)
+            fx.addWidget(self.idle)
+            fx.addWidget(self.busy)
+
             self.picker = QColorDialog()
             self.picker.setOptions(QColorDialog.ColorDialogOption.NoButtons
                                    | QColorDialog.ColorDialogOption.DontUseNativeDialog)
@@ -251,7 +525,6 @@ def run_gui(settings):
             for i in range(QColorDialog.customCount()):
                 fav = self.s["favorites"][i] if i < len(self.s["favorites"]) else "FFFFFF"
                 QColorDialog.setCustomColor(i, QColor("#" + fav))
-            self.picker.setCurrentColor(QColor("#" + self.s["color"]))
             self.picker.currentColorChanged.connect(self.color_changed)
 
             self.bright = QSlider(Qt.Orientation.Horizontal)
@@ -280,6 +553,7 @@ def run_gui(settings):
 
             lay = QVBoxLayout(self)
             lay.addLayout(top)
+            lay.addLayout(fx)
             lay.addWidget(self.picker)
             lay.addLayout(row)
             lay.addLayout(bottom)
@@ -288,26 +562,54 @@ def run_gui(settings):
             self.timer = QTimer(self, singleShot=True, interval=250)
             self.timer.timeout.connect(self.send)
 
-            self.refresh_labels()
+            self.refresh()
+            self.show_target()
             self.load_devices()
+            if self.s["effect"] == "load":
+                start_daemon()
 
-        # -- state changes
-        def refresh_labels(self):
+        # -- which color the picker is editing
+        def target(self):
+            if self.s["effect"] == "solid":
+                return "color"
+            return "idle" if self.idle.isChecked() else "busy"
+
+        def show_target(self):
+            self.picker.blockSignals(True)
+            self.picker.setCurrentColor(QColor("#" + self.s[self.target()]))
+            self.picker.blockSignals(False)
+
+        def refresh(self):
             self.power.setText("On" if self.s["on"] else "Off")
             self.bright_value.setText(f"{self.s['brightness']}%")
+            load_on = self.s["effect"] == "load"
+            self.idle.setVisible(load_on)
+            self.busy.setVisible(load_on)
+            self.idle.setStyleSheet(chip_style(self.s["idle"]))
+            self.busy.setStyleSheet(chip_style(self.s["busy"]))
 
+        # -- state changes
         def changed(self):
-            self.refresh_labels()
+            self.refresh()
             save(self.s)
-            self.timer.start()
+            if self.s["effect"] == "load":
+                start_daemon()  # picks up the saved settings by itself
+                self.show_error(None)
+            else:
+                self.timer.start()
 
         def color_changed(self, color):
             if color.isValid():
-                self.s["color"] = color.name()[1:].upper()
+                self.s[self.target()] = color.name()[1:].upper()
                 if not self.s["on"]:
                     self.power.setChecked(True)  # calls changed()
                     return
                 self.changed()
+
+        def effect_toggled(self, load_on):
+            self.s["effect"] = "load" if load_on else "solid"
+            self.show_target()
+            self.changed()
 
         def brightness_changed(self, value):
             self.s["brightness"] = value
@@ -340,6 +642,8 @@ def run_gui(settings):
             return proc
 
         def send(self):
+            if self.s["effect"] == "load":
+                return
             if self.proc is not None:
                 self.pending = True
                 return
@@ -399,21 +703,31 @@ def run_gui(settings):
 
 # --------------------------------------------------------------------- cli --
 
+USAGE = """\
+fanlights                         open the window
+fanlights COLOR [BRIGHTNESS]      solid hex color, like FA5B3D, at 0-100%
+fanlights on | off | random | solid
+fanlights load [IDLE BUSY]        follow CPU load from IDLE to BUSY color
+"""
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(
-        prog="fanlights",
-        description="Set the color of RGB case fans through OpenRGB. "
-                    "With no arguments, opens the window.")
-    p.add_argument("color", nargs="?",
-                   help="hex color like FA5B3D, or on, off, random")
-    p.add_argument("brightness", nargs="?", type=int, help="0-100")
+        prog="fanlights", usage=USAGE,
+        description="Set the color of RGB case fans through OpenRGB.")
+    p.add_argument("words", nargs="*", help=argparse.SUPPRESS)
+    p.add_argument("--brightness", type=int, metavar="0-100")
     p.add_argument("--restore", action="store_true",
                    help="apply the saved settings (used at login)")
     p.add_argument("--device", help="OpenRGB device name, or part of it")
     p.add_argument("--list", action="store_true", help="list OpenRGB devices")
     p.add_argument("--autostart", choices=["on", "off"],
                    help="apply the saved settings at every login")
+    p.add_argument("--daemon", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args(argv)
+
+    if args.daemon:
+        return run_daemon()
 
     s = load()
     if args.device:
@@ -434,34 +748,47 @@ def main(argv=None):
         print("\n".join(parse_devices(r.stdout)))
         return 0
 
-    if args.color is None and args.brightness is None and not args.restore:
+    words = args.words
+    if args.restore:
+        if words:
+            p.error("--restore takes no colors")
+        if s["effect"] == "load":
+            return run_daemon()
+    elif not words and args.brightness is None:
         if args.autostart or args.device:
             save(s)
             return 0
         return run_gui(s)
 
-    if args.color:
-        word = args.color.lower()
-        if word in ("on", "off"):
-            s["on"] = word == "on"
-        elif word == "random":
-            import colorsys
-            r, g, b = colorsys.hsv_to_rgb(random.random(), 1, 1)
-            s["color"] = f"{int(r * 255):02X}{int(g * 255):02X}{int(b * 255):02X}"
-            s["on"] = True
-        else:
-            try:
-                s["color"] = parse_color(args.color)
-            except ValueError as e:
-                p.error(str(e))
-            s["on"] = True
+    try:
+        if words:
+            w0 = words[0].lower()
+            if w0 in ("on", "off") and len(words) == 1:
+                s["on"] = w0 == "on"
+            elif w0 == "solid" and len(words) == 1:
+                s["effect"] = "solid"
+            elif w0 == "random" and len(words) == 1:
+                r, g, b = colorsys.hsv_to_rgb(random.random(), 1, 1)
+                s.update(color=to_hex((r * 255, g * 255, b * 255)), effect="solid", on=True)
+            elif w0 == "load" and len(words) in (1, 3):
+                if len(words) == 3:
+                    s["idle"], s["busy"] = parse_color(words[1]), parse_color(words[2])
+                s.update(effect="load", on=True)
+            elif len(words) <= 2:
+                s.update(color=parse_color(words[0]), effect="solid", on=True)
+                if len(words) == 2:
+                    args.brightness = int(words[1])
+            else:
+                raise ValueError("too many arguments")
+    except ValueError as e:
+        p.error(str(e))
     if args.brightness is not None:
         if not 0 <= args.brightness <= 100:
             p.error("brightness must be 0-100")
         s["brightness"] = args.brightness
 
     save(s)
-    err = apply(s)
+    err = push(s)
     if err:
         print(f"fanlights: {err}", file=sys.stderr)
         return 1
