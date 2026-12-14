@@ -700,8 +700,10 @@ def run_gui(settings):
     app = QApplication(sys.argv)
     app.setApplicationName("Fanlights")
     app.setDesktopFileName("fanlights")
-    icon = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icon.svg")
-    if os.path.isfile(icon):
+    here = os.path.dirname(os.path.realpath(__file__))
+    icon = next((p for p in (os.path.join(here, "icon.png"), os.path.join(here, "icon.svg"))
+                 if os.path.isfile(p)), None)
+    if icon:
         app.setWindowIcon(QIcon(icon))
 
     class WheelGuard(QObject):

@@ -18,15 +18,18 @@ done
 [ -x "$here/.venv/bin/python" ] || uv venv --python 3.12 "$here/.venv"
 VIRTUAL_ENV="$here/.venv" uv pip install -r "$here/requirements.txt"
 
+icons="$HOME/.local/share/icons/hicolor"
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
-         "$HOME/.local/share/icons/hicolor/scalable/apps"
+         "$icons/scalable/apps" "$icons/256x256/apps"
 
 cat > "$HOME/.local/bin/fanlights" <<EOS
 #!/bin/sh
 exec "$here/.venv/bin/python" "$here/fanlights.py" "\$@"
 EOS
 chmod +x "$HOME/.local/bin/fanlights"
-cp "$here/icon.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/fanlights.svg"
+cp "$here/icon.svg" "$icons/scalable/apps/fanlights.svg"
+cp "$here/icon.png" "$icons/256x256/apps/fanlights.png"
+touch "$icons"  # so running apps notice the new icon
 
 cat > "$HOME/.local/share/applications/fanlights.desktop" <<EOS
 [Desktop Entry]

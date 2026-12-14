@@ -1,11 +1,59 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" rx="26" fill="#1d1d22"/>
-  <circle cx="64" cy="64" r="46" fill="none" stroke="#fa5b3d" stroke-width="7"/>
-  <g fill="#fa5b3d">
-    <path id="b" d="M64 64C58 50 52 34 64 24C78 30 76 48 64 64Z"/>
-    <use href="#b" transform="rotate(90 64 64)"/>
-    <use href="#b" transform="rotate(180 64 64)"/>
-    <use href="#b" transform="rotate(270 64 64)"/>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2833"/>
+      <stop offset="1" stop-color="#141218"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0.15" y1="0.1" x2="0.85" y2="0.9">
+      <stop offset="0" stop-color="#fff08a"/>
+      <stop offset="0.5" stop-color="#ff8c19"/>
+      <stop offset="1" stop-color="#e5203a"/>
+    </linearGradient>
+    <radialGradient id="blade" cx="64" cy="64" r="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0.25" stop-color="#fff3a6"/>
+      <stop offset="0.65" stop-color="#ff9a2e"/>
+      <stop offset="1" stop-color="#e8452c"/>
+    </radialGradient>
+    <radialGradient id="hub" cx="0.38" cy="0.32" r="0.8">
+      <stop offset="0" stop-color="#4a4552"/>
+      <stop offset="1" stop-color="#1a181e"/>
+    </radialGradient>
+    <radialGradient id="well" cx="64" cy="64" r="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0.6" stop-color="#0d0c10"/>
+      <stop offset="1" stop-color="#1e1b22"/>
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.2"/>
+    </filter>
+    <path id="b" d="M60.07 54.26 C55.23 46.02 56.02 31.98 66.86 23.10 A41 41 0 0 1 86.93 30.01 C78.47 34.34 72.95 43.90 69.25 54.91 A10.5 10.5 0 0 0 60.07 54.26 Z"/>
+  </defs>
+
+  <!-- fan frame -->
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="25.25" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.5"/>
+  <g fill="#0d0c10" stroke="#3b3742" stroke-width="1.2">
+    <circle cx="20" cy="20" r="4.2"/><circle cx="108" cy="20" r="4.2"/>
+    <circle cx="20" cy="108" r="4.2"/><circle cx="108" cy="108" r="4.2"/>
   </g>
-  <circle cx="64" cy="64" r="8" fill="#1d1d22" stroke="#fa5b3d" stroke-width="4"/>
+
+  <!-- RGB ring with glow -->
+  <circle cx="64" cy="64" r="45" fill="url(#well)"/>
+  <circle cx="64" cy="64" r="45" fill="none" stroke="url(#ring)" stroke-width="6" filter="url(#glow)" opacity="0.9"/>
+  <circle cx="64" cy="64" r="45" fill="none" stroke="url(#ring)" stroke-width="3.5"/>
+
+  <!-- blades -->
+  <g fill="url(#blade)" stroke="#8a2412" stroke-opacity="0.45" stroke-width="0.9" stroke-linejoin="round">
+    <use xlink:href="#b"/>
+    <use xlink:href="#b" transform="rotate(51.43 64 64)"/>
+    <use xlink:href="#b" transform="rotate(102.86 64 64)"/>
+    <use xlink:href="#b" transform="rotate(154.29 64 64)"/>
+    <use xlink:href="#b" transform="rotate(205.71 64 64)"/>
+    <use xlink:href="#b" transform="rotate(257.14 64 64)"/>
+    <use xlink:href="#b" transform="rotate(308.57 64 64)"/>
+  </g>
+
+  <!-- hub -->
+  <circle cx="64" cy="65.5" r="14" fill="#000" opacity="0.35" filter="url(#glow)"/>
+  <circle cx="64" cy="64" r="12.5" fill="url(#hub)" stroke="#000" stroke-opacity="0.35" stroke-width="1"/>
+  <circle cx="64" cy="64" r="4" fill="#fa5b3d"/>
 </svg>
