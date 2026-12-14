@@ -3,6 +3,7 @@
 
 import argparse
 import colorsys
+import ctypes
 import fcntl
 import glob
 import json
@@ -27,7 +28,8 @@ DEFAULTS = {
     "color": "FA5B3D",
     "brightness": 100,
     "on": True,
-    "effect": "solid",   # "solid", or "load" to follow CPU load from idle to busy
+    "effect": "solid",   # "solid", or "load" to follow computer load from idle to busy
+    "source": "both",    # what "load" follows: "cpu", "gpu", or "both" (the busier one)
     "idle": "FFF08A",
     "busy": "E25822",
     "device": "Mystic Light",
@@ -37,6 +39,7 @@ DEFAULTS = {
     "favorites": [],
 }
 EFFECTS = ("solid", "load")
+SOURCES = ("both", "cpu", "gpu")
 
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})$")
 DEVICE_LINE_RE = re.compile(r"^(\d+): (.+)$")
@@ -108,6 +111,8 @@ def clean(settings):
     s["on"] = s["on"] is not False
     if s["effect"] not in EFFECTS:
         s["effect"] = "solid"
+    if s["source"] not in SOURCES:
+        s["source"] = "both"
     for key in ("device", "mode", "openrgb"):
         s[key] = str(s[key]).strip()
     # Never let a value be read as a command-line option by OpenRGB.
@@ -242,6 +247,54 @@ class CpuLoad:
         return 0.0 if d_total <= 0 else max(0.0, min(1.0, 1 - d_idle / d_total))
 
 
+class NvmlUtilization(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+class GpuLoad:
+    """The busiest GPU's utilization: NVIDIA through NVML, AMD through sysfs."""
+
+    def __init__(self):
+        self.nvml = None
+        self.handles = []
+        self.amd = sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent"))
+        try:
+            nvml = ctypes.CDLL("libnvidia-ml.so.1")
+        except OSError:
+            return
+        nvml.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+        nvml.nvmlDeviceGetUtilizationRates.argtypes = [ctypes.c_void_p,
+                                                       ctypes.POINTER(NvmlUtilization)]
+        if nvml.nvmlInit_v2() != 0:
+            return
+        self.nvml = nvml
+        count = ctypes.c_uint()
+        if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)) == 0:
+            for i in range(count.value):
+                h = ctypes.c_void_p()
+                if nvml.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) == 0:
+                    self.handles.append(h)
+
+    def sample(self):
+        values = []
+        u = NvmlUtilization()
+        for h in self.handles:
+            if self.nvml.nvmlDeviceGetUtilizationRates(h, ctypes.byref(u)) == 0:
+                values.append(u.gpu / 100)
+        for path in self.amd:
+            try:
+                with open(path) as f:
+                    values.append(int(f.read()) / 100)
+            except (OSError, ValueError):
+                pass
+        return max(0.0, min(1.0, max(values, default=0.0)))
+
+    def close(self):
+        if self.nvml is not None:
+            self.nvml.nvmlShutdown()
+            self.nvml = None
+
+
 def lock(path=LOCK_FILE):
     """Hold the single-instance lock. Returns the open fd, or None if held."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -352,7 +405,18 @@ def run_daemon():
             sent = color
 
     cpu = CpuLoad()
-    level = cpu.sample()
+    gpu = GpuLoad()
+    if not (gpu.handles or gpu.amd):
+        log("no GPU load source found (NVIDIA NVML or AMD sysfs)")
+
+    def sample():
+        c = cpu.sample()  # every tick, so each reading covers one tick
+        if s["source"] == "cpu":
+            return c
+        g = gpu.sample()
+        return g if s["source"] == "gpu" else max(c, g)
+
+    level = sample()
     try:
         while not stop.is_set():
             if dev is None and not connect():
@@ -375,7 +439,7 @@ def run_daemon():
                 if s["effect"] != "load":
                     send(output_color(s))
                     break
-                now = cpu.sample()
+                now = sample()
                 tau = RISE if now > level else FALL
                 level += (now - level) * (1 - math.exp(-TICK / tau))
                 send(output_color(s, level))
@@ -386,6 +450,7 @@ def run_daemon():
                 continue
             stop.wait(TICK)
     finally:
+        gpu.close()
         if client is not None:
             try:
                 client.disconnect()
@@ -494,13 +559,19 @@ def run_gui(settings):
 
             # Solid color, or follow CPU load between two colors.
             self.solid = QPushButton("Solid")
-            self.loadfx = QPushButton("CPU load")
+            self.loadfx = QPushButton("Load")
             effects = QButtonGroup(self)
             for b in (self.solid, self.loadfx):
                 b.setCheckable(True)
                 effects.addButton(b)
             (self.loadfx if self.s["effect"] == "load" else self.solid).setChecked(True)
             self.loadfx.toggled.connect(self.effect_toggled)
+
+            self.source = QComboBox()
+            for key, label in (("both", "CPU + GPU"), ("cpu", "CPU"), ("gpu", "GPU")):
+                self.source.addItem(label, key)
+            self.source.setCurrentIndex(SOURCES.index(self.s["source"]))
+            self.source.currentIndexChanged.connect(self.source_changed)
 
             self.idle = QPushButton("Idle")
             self.busy = QPushButton("Busy")
@@ -514,6 +585,7 @@ def run_gui(settings):
             fx = QHBoxLayout()
             fx.addWidget(self.solid)
             fx.addWidget(self.loadfx)
+            fx.addWidget(self.source)
             fx.addStretch(1)
             fx.addWidget(self.idle)
             fx.addWidget(self.busy)
@@ -583,6 +655,7 @@ def run_gui(settings):
             self.power.setText("On" if self.s["on"] else "Off")
             self.bright_value.setText(f"{self.s['brightness']}%")
             load_on = self.s["effect"] == "load"
+            self.source.setVisible(load_on)
             self.idle.setVisible(load_on)
             self.busy.setVisible(load_on)
             self.idle.setStyleSheet(chip_style(self.s["idle"]))
@@ -609,6 +682,10 @@ def run_gui(settings):
         def effect_toggled(self, load_on):
             self.s["effect"] = "load" if load_on else "solid"
             self.show_target()
+            self.changed()
+
+        def source_changed(self, _index):
+            self.s["source"] = self.source.currentData()
             self.changed()
 
         def brightness_changed(self, value):
@@ -705,9 +782,9 @@ def run_gui(settings):
 
 USAGE = """\
 fanlights                         open the window
-fanlights COLOR [BRIGHTNESS]      solid hex color, like FA5B3D, at 0-100%
+fanlights COLOR [BRIGHTNESS]      solid hex color, like FA5B3D, at 0-100%%
 fanlights on | off | random | solid
-fanlights load [IDLE BUSY]        follow CPU load from IDLE to BUSY color
+fanlights load [IDLE BUSY]        follow CPU/GPU load from IDLE to BUSY color
 """
 
 
@@ -717,6 +794,8 @@ def main(argv=None):
         description="Set the color of RGB case fans through OpenRGB.")
     p.add_argument("words", nargs="*", help=argparse.SUPPRESS)
     p.add_argument("--brightness", type=int, metavar="0-100")
+    p.add_argument("--source", choices=["cpu", "gpu", "both"],
+                   help="what the load effect follows (both: the busier one)")
     p.add_argument("--restore", action="store_true",
                    help="apply the saved settings (used at login)")
     p.add_argument("--device", help="OpenRGB device name, or part of it")
@@ -754,7 +833,7 @@ def main(argv=None):
             p.error("--restore takes no colors")
         if s["effect"] == "load":
             return run_daemon()
-    elif not words and args.brightness is None:
+    elif not words and args.brightness is None and args.source is None:
         if args.autostart or args.device:
             save(s)
             return 0
@@ -782,6 +861,8 @@ def main(argv=None):
                 raise ValueError("too many arguments")
     except ValueError as e:
         p.error(str(e))
+    if args.source:
+        s["source"] = args.source
     if args.brightness is not None:
         if not 0 <= args.brightness <= 100:
             p.error("brightness must be 0-100")

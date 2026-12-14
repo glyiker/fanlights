@@ -5,7 +5,8 @@ picker with a brightness slider and an on/off button, and fans change as you
 drag. It uses [OpenRGB](https://openrgb.org) to talk to the hardware.
 
 Fans can also follow how hard the computer is working: pick an **Idle** and a
-**Busy** color, and they shift smoothly between the two with CPU load.
+**Busy** color, and they shift smoothly between the two with CPU load, GPU
+load, or whichever of the two is busier.
 
 Your color can be re-applied at every login, since most motherboards forget it
 when they power off.
@@ -40,8 +41,9 @@ Open **Fanlights** from your app menu, or run `fanlights`.
     fanlights FA5B3D             set a color (and remember it)
     fanlights FA5B3D 40          ...at 40% brightness
     fanlights off | on | random
-    fanlights load               follow CPU load between the idle and busy colors
+    fanlights load               follow load between the idle and busy colors
     fanlights load FFF08A E25822 ...and set those two colors
+    fanlights --source gpu       follow cpu, gpu, or both (the busier one)
     fanlights solid              back to one color
     fanlights --restore          apply the saved settings
     fanlights --list             list OpenRGB devices
@@ -57,8 +59,9 @@ Settings live in `~/.config/fanlights/settings.json`:
 | `color`      | Hex color, like `FA5B3D`                                   |
 | `brightness` | 0–100                                                      |
 | `on`         | `false` turns the lights off                               |
-| `effect`     | `solid`, or `load` to follow CPU load                      |
-| `idle`, `busy` | The colors at 0% and 100% CPU load                       |
+| `effect`     | `solid`, or `load` to follow computer load                 |
+| `source`     | What `load` follows: `cpu`, `gpu`, or `both` (the busier)  |
+| `idle`, `busy` | The colors at 0% and 100% load                           |
 | `port`       | Local port for the load effect's OpenRGB server (6743)     |
 | `device`     | OpenRGB device name, or part of it (case doesn't matter)   |
 | `mode`       | OpenRGB mode to use; `direct` by default, `static` on some devices |
@@ -68,11 +71,14 @@ Settings live in `~/.config/fanlights/settings.json`:
 ## How the load effect works
 
 While the load effect is on, a small background process (`fanlights
---daemon`) samples CPU load from `/proc/stat` four times a second and smooths
-it, so the color heats up within a second or two and cools off more slowly. It
+--daemon`) samples load four times a second and smooths it, so the color heats up within a second or two and cools off more slowly. It
 runs its own OpenRGB SDK server on `127.0.0.1` so colors can change without
 OpenRGB re-detecting your hardware each time. Switching back to a solid color
 stops both.
+
+CPU load comes from `/proc/stat`. GPU load comes from the NVIDIA driver (NVML,
+`libnvidia-ml.so.1`) or, for AMD cards, `gpu_busy_percent` in sysfs; with
+several GPUs, the busiest one counts. Intel GPUs aren't supported.
 
 Like any OpenRGB SDK server, it accepts connections from any program on this
 computer (not from the network).
