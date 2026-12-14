@@ -32,7 +32,7 @@ cat > "$HOME/.local/share/applications/fanlights.desktop" <<EOS
 [Desktop Entry]
 Type=Application
 Name=Fanlights
-Comment=Set the color of your RGB case fans
+Comment=Set the colors of your RGB fans, keyboard and other lights
 Exec=$HOME/.local/bin/fanlights
 Icon=fanlights
 Terminal=false
