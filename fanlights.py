@@ -4,6 +4,7 @@
 import argparse
 import colorsys
 import ctypes
+import faulthandler
 import fcntl
 import glob
 import json
@@ -13,15 +14,17 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
-import threading
 import time
 
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 CONFIG_DIR = os.path.join(CONFIG_HOME, "fanlights")
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 AUTOSTART_FILE = os.path.join(CONFIG_HOME, "autostart", "fanlights.desktop")
+SERVICE = "fanlights.service"
+SERVICE_FILE = os.path.join(CONFIG_HOME, "systemd", "user", SERVICE)
 LOCK_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or CONFIG_DIR, "fanlights.lock")
 
 DEFAULTS = {
@@ -37,6 +40,8 @@ DEFAULTS = {
     "openrgb": "",
     "port": 6743,
     "favorites": [],
+    "preview": "",        # shown instead of the load color until preview_until
+    "preview_until": 0,
 }
 EFFECTS = ("solid", "load")
 SOURCES = ("both", "cpu", "gpu")
@@ -73,11 +78,16 @@ def mix(a, b, t):
     return to_hex(x + (y - x) * t for x, y in zip(to_rgb(a), to_rgb(b)))
 
 
+PREVIEW_SECONDS = 2
+
+
 def output_color(settings, load=None):
-    """The color to send: effect, on/off and brightness applied."""
+    """The color to send: effect, preview, on/off and brightness applied."""
     if not settings["on"]:
         return "000000"
-    if settings["effect"] == "load" and load is not None:
+    if settings["preview"] and time.time() < settings["preview_until"]:
+        c = settings["preview"]
+    elif settings["effect"] == "load" and load is not None:
         c = mix(settings["idle"], settings["busy"], load)
     else:
         c = settings["color"]
@@ -98,6 +108,13 @@ def clean(settings):
             s[key] = parse_color(str(s[key]))
         except ValueError:
             s[key] = DEFAULTS[key]
+    try:
+        s["preview"] = parse_color(str(s["preview"])) if s["preview"] else ""
+        s["preview_until"] = float(s["preview_until"])
+        if not math.isfinite(s["preview_until"]):
+            raise ValueError
+    except (TypeError, ValueError):
+        s["preview"], s["preview_until"] = "", 0
     try:
         s["brightness"] = max(0, min(100, int(s["brightness"])))
     except (TypeError, ValueError):
@@ -318,6 +335,16 @@ def daemon_running():
 def start_daemon():
     if daemon_running():
         return
+    systemctl = shutil.which("systemctl")
+    if systemctl and os.path.isfile(SERVICE_FILE):
+        try:
+            r = subprocess.run([systemctl, "--user", "start", "--no-block", SERVICE],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=10)
+            if r.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     subprocess.Popen(launcher() + ["--daemon"], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
@@ -332,20 +359,53 @@ def die_with_parent():
         pass
 
 
+class Notifier:
+    """systemd notifications (READY, WATCHDOG) when run as a service."""
+
+    def __init__(self):
+        addr = os.environ.get("NOTIFY_SOCKET", "")
+        self.sock = None
+        if addr.startswith(("/", "@")):
+            self.addr = "\0" + addr[1:] if addr[0] == "@" else addr
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+
+    def __call__(self, msg):
+        if self.sock is not None:
+            try:
+                self.sock.sendto(msg.encode(), self.addr)
+            except OSError:
+                pass
+
+
 def log(msg):
     print(f"fanlights: {msg}", file=sys.stderr, flush=True)
 
 
+def quit_on_signal(*_):
+    # Raise instead of touching locks: a handler that takes a lock can deadlock
+    # with the code it interrupted. "finally" blocks still clean up.
+    raise SystemExit(0)
+
+
 def run_daemon():
+    notify = Notifier()
+    notify("READY=1")
     fd = lock()
     if fd is None:
         return 0  # one is already running
     from openrgb import OpenRGBClient
     from openrgb.utils import RGBColor
 
-    stop = threading.Event()
+    # If the loop ever stalls, systemd's watchdog sends SIGABRT, and this
+    # writes every thread's stack to the log first. SIGUSR1 does it on demand.
+    faulthandler.enable()
+    faulthandler.register(signal.SIGUSR1, all_threads=True)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda *_: stop.set())
+        signal.signal(sig, quit_on_signal)
+
+    def nap(seconds):
+        notify("WATCHDOG=1")
+        time.sleep(seconds)
 
     s = load()
     seen = settings_mtime()
@@ -374,15 +434,15 @@ def run_daemon():
         nonlocal client, dev, sent
         client = dev = sent = None
         deadline = time.monotonic() + 30
-        while not stop.is_set() and time.monotonic() < deadline:
+        while time.monotonic() < deadline:
             try:
                 c = OpenRGBClient("127.0.0.1", s["port"], "Fanlights")
             except OSError:
                 if not start_server():
                     return False
-                stop.wait(0.5)
+                nap(0.5)
                 continue
-            while not stop.is_set() and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
                 want = s["device"].lower()
                 found = next((d for d in c.devices if want in d.name.lower()), None)
                 if found:
@@ -391,7 +451,7 @@ def run_daemon():
                         found.set_mode(found.modes[modes.index(s["mode"].lower())])
                     client, dev = c, found
                     return True
-                stop.wait(0.5)
+                nap(0.5)
                 c.update()
             log(f'no OpenRGB device matching "{s["device"]}"')
             c.disconnect()
@@ -418,9 +478,9 @@ def run_daemon():
 
     level = sample()
     try:
-        while not stop.is_set():
+        while True:
             if dev is None and not connect():
-                stop.wait(10)
+                nap(10)
                 continue
             m = settings_mtime()
             if m != seen:
@@ -446,9 +506,9 @@ def run_daemon():
             except Exception as e:  # connection to the server lost
                 log(f"lost OpenRGB connection: {e}")
                 dev = None
-                stop.wait(2)
+                nap(2)
                 continue
-            stop.wait(TICK)
+            nap(TICK)
     finally:
         gpu.close()
         if client is not None:
@@ -514,7 +574,7 @@ def set_autostart(enabled):
 # --------------------------------------------------------------------- gui --
 
 def run_gui(settings):
-    from PyQt6.QtCore import QProcess, Qt, QTimer
+    from PyQt6.QtCore import QEvent, QObject, QProcess, Qt, QTimer
     from PyQt6.QtGui import QColor, QIcon
     from PyQt6.QtWidgets import (
         QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox,
@@ -527,6 +587,18 @@ def run_gui(settings):
     icon = os.path.join(os.path.dirname(os.path.realpath(__file__)), "icon.svg")
     if os.path.isfile(icon):
         app.setWindowIcon(QIcon(icon))
+
+    class WheelGuard(QObject):
+        """Scrolling past a dropdown mustn't change it, so pick by clicking."""
+
+        def eventFilter(self, obj, event):
+            return event.type() == QEvent.Type.Wheel
+
+    wheel_guard = WheelGuard(app)
+
+    def guarded(combo):
+        combo.installEventFilter(wheel_guard)
+        return combo
 
     def chip_style(hexcolor):
         r, g, b = to_rgb(hexcolor)
@@ -543,8 +615,7 @@ def run_gui(settings):
             self.proc = None
             self.pending = False
 
-            self.device = QComboBox()
-            self.device.setEditable(True)
+            self.device = guarded(QComboBox())
             self.device.addItem(self.s["device"])
             self.device.currentTextChanged.connect(self.device_changed)
 
@@ -567,7 +638,7 @@ def run_gui(settings):
             (self.loadfx if self.s["effect"] == "load" else self.solid).setChecked(True)
             self.loadfx.toggled.connect(self.effect_toggled)
 
-            self.source = QComboBox()
+            self.source = guarded(QComboBox())
             for key, label in (("both", "CPU + GPU"), ("cpu", "CPU"), ("gpu", "GPU")):
                 self.source.addItem(label, key)
             self.source.setCurrentIndex(SOURCES.index(self.s["source"]))
@@ -580,7 +651,7 @@ def run_gui(settings):
                 b.setCheckable(True)
                 ends.addButton(b)
             self.idle.setChecked(True)
-            self.idle.toggled.connect(lambda _: self.show_target())
+            self.idle.toggled.connect(self.end_toggled)
 
             fx = QHBoxLayout()
             fx.addWidget(self.solid)
@@ -651,6 +722,13 @@ def run_gui(settings):
             self.picker.setCurrentColor(QColor("#" + self.s[self.target()]))
             self.picker.blockSignals(False)
 
+        def end_toggled(self, _checked):
+            self.show_target()
+            if self.s["effect"] == "load":
+                self.s["preview"] = self.s[self.target()]
+                self.s["preview_until"] = time.time() + PREVIEW_SECONDS
+                self.changed()
+
         def refresh(self):
             self.power.setText("On" if self.s["on"] else "Off")
             self.bright_value.setText(f"{self.s['brightness']}%")
@@ -674,6 +752,9 @@ def run_gui(settings):
         def color_changed(self, color):
             if color.isValid():
                 self.s[self.target()] = color.name()[1:].upper()
+                if self.s["effect"] == "load":
+                    self.s["preview"] = self.s[self.target()]
+                    self.s["preview_until"] = time.time() + PREVIEW_SECONDS
                 if not self.s["on"]:
                     self.power.setChecked(True)  # calls changed()
                     return
@@ -831,8 +912,6 @@ def main(argv=None):
     if args.restore:
         if words:
             p.error("--restore takes no colors")
-        if s["effect"] == "load":
-            return run_daemon()
     elif not words and args.brightness is None and args.source is None:
         if args.autostart or args.device:
             save(s)

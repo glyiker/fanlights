@@ -43,6 +43,26 @@ if command -v update-desktop-database >/dev/null; then
     update-desktop-database "$HOME/.local/share/applications"
 fi
 
+# The load effect's background process runs as a systemd user service when
+# systemd is there, so a watchdog can restart it if it ever stops responding.
+if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+    mkdir -p "$HOME/.config/systemd/user"
+    cat > "$HOME/.config/systemd/user/fanlights.service" <<EOS
+[Unit]
+Description=Fanlights load effect
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=$HOME/.local/bin/fanlights --daemon
+Restart=on-failure
+RestartSec=3
+WatchdogSec=20
+TimeoutAbortSec=10
+EOS
+    systemctl --user daemon-reload
+fi
+
 # Older versions started a different script at login; point it at this one.
 if [ -f "$HOME/.config/autostart/fanlights.desktop" ]; then
     "$HOME/.local/bin/fanlights" --autostart on

@@ -74,7 +74,16 @@ While the load effect is on, a small background process (`fanlights
 --daemon`) samples load four times a second and smooths it, so the color heats up within a second or two and cools off more slowly. It
 runs its own OpenRGB SDK server on `127.0.0.1` so colors can change without
 OpenRGB re-detecting your hardware each time. Switching back to a solid color
-stops both.
+stops both. While you pick the Idle or Busy color, the fans show that color for
+a couple of seconds so you can see it.
+
+Where systemd is available, `install.sh` sets this up as a user service,
+`fanlights.service`, with a watchdog: if the process ever stops responding for
+20 seconds, systemd restarts it and its OpenRGB server, and logs where it was
+stuck. See what it's doing with:
+
+    systemctl --user status fanlights
+    journalctl --user -u fanlights
 
 CPU load comes from `/proc/stat`. GPU load comes from the NVIDIA driver (NVML,
 `libnvidia-ml.so.1`) or, for AMD cards, `gpu_busy_percent` in sysfs; with
