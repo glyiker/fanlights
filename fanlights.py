@@ -402,11 +402,23 @@ def quit_on_signal(*_):
     raise SystemExit(0)
 
 
+MODE_FLAG_AUTOMATIC_SAVE = 1 << 9
+
+
+def saves_itself(dev):
+    """Devices that store lighting changes in their own memory (often
+    keyboards). Their memory wears with every write, so they get no load
+    effect, and changes to them settle before they're sent."""
+    return any(int(m.flags or 0) & MODE_FLAG_AUTOMATIC_SAVE for m in dev.modes)
+
+
 def device_effects(dev):
     modes = {m.name.lower() for m in dev.modes}
     effects = []
     if modes & {"direct", "static"}:
-        effects += ["solid", "load"]
+        effects.append("solid")
+        if not saves_itself(dev):
+            effects.append("load")
     if "reactive" in modes:
         effects.append("keypress")
     return effects
@@ -432,6 +444,7 @@ class Target:
     def __init__(self, dev):
         self.dev = dev
         self.modes = {m.name.lower(): m for m in dev.modes}
+        self.saves = saves_itself(dev)
         self.mode = None      # mode we last set
         self.shown = None     # plan we last applied
         self.wanted = None    # plan waiting to settle
@@ -453,9 +466,10 @@ class Target:
         if p == self.shown:
             self.wanted = None
             return
-        # Keypress and off are saved by the device itself; let them settle so
-        # dragging a slider doesn't write its memory over and over.
-        saved_on_device = p[0] == "keypress" or (p[0] == "off" and "off" in self.modes)
+        # Changes a device saves in its own memory settle first, so dragging a
+        # slider or the color picker doesn't write that memory over and over.
+        saved_on_device = (self.saves or p[0] == "keypress"
+                           or (p[0] == "off" and "off" in self.modes))
         if saved_on_device:
             if p != self.wanted:
                 self.wanted, self.since = p, now
@@ -1048,6 +1062,14 @@ def main(argv=None):
         if not 0 <= args.brightness <= 100:
             p.error("brightness must be 0-100")
         cfg["brightness"] = args.brightness
+
+    state = read_state()
+    names = [d.get("name", "") for d in state.get("devices", []) if isinstance(d, dict)]
+    name = match(names, key)
+    if name is not None:
+        effects = next(d.get("effects", []) for d in state["devices"] if d.get("name") == name)
+        if cfg["effect"] not in effects:
+            p.error(f"{name} can't do {cfg['effect']} (it can do: {', '.join(effects)})")
 
     s["devices"][key] = cfg
     save(s)

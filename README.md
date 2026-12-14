@@ -8,7 +8,8 @@ lights change as you drag.
 Each device gets one of three effects:
 
 - **Solid**: one color.
-- **Load**: follow how hard the computer is working. Pick an **Idle** and a
+- **Load**: follow how hard the computer is working (not offered on devices
+  that save every change to their own memory; see *How it works*). Pick an **Idle** and a
   **Busy** color, and the lights shift smoothly between them with CPU load,
   GPU load, or CPU *or* GPU — whichever of the two is busier at the moment
   (the two are never added together).
@@ -85,8 +86,11 @@ times a second and smooths it, so colors heat up within a second or two and
 cool off more slowly. While you pick an Idle or Busy color, the lights show
 that color for a couple of seconds so you can see it.
 
-Keypress and off are stored by some keyboards themselves, so Fanlights waits
-half a second for those settings to stop changing before sending them.
+Some devices, often keyboards, store every lighting change in their own
+memory, which wears with each write. Fanlights spots them from OpenRGB's mode
+flags: they don't get the load effect, and any change to them waits half a
+second to stop changing before it's sent, so dragging a slider doesn't write
+their memory over and over. Keypress and off settle the same way.
 
 Where systemd is available, `install.sh` sets the service up as
 `fanlights.service`, with a watchdog: if it ever stops responding for 20
